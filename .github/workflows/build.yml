@@ -1,0 +1,41 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - run: bun install
+
+      - name: Build plugins
+        run: ./gradlew --no-daemon packageAllPlugins
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rejoin-voice
+          path: build/dist/*.zip
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip=$(ls build/dist/*.zip | head -n 1)
+          tag="v$(jq -r .version plugins/rejoin-voice/manifest.json)"
+          gh release create "$tag" "$zip" --title "Rejoin Voice $tag" --notes "Valenced plugin build" \
+            || gh release upload "$tag" "$zip" --clobber
