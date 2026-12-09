@@ -26,15 +26,30 @@ type VoiceState = {
 type VoiceActions = { selectVoiceChannel(channelId: string | null): void }
 
 const channels = () =>
-	Stores.ChannelStore as unknown as { getChannel(id: string): Channel | undefined }
+	Stores.ChannelStore as unknown as {
+		getChannel(id: string): Channel | undefined
+	}
 const users = () =>
-	Stores.UserStore as unknown as { getCurrentUser(): { id: string } | undefined }
+	Stores.UserStore as unknown as {
+		getCurrentUser(): { id: string } | undefined
+	}
 const permissions = () =>
 	Stores.PermissionStore as unknown as {
 		can(permission: bigint, channel: Channel): boolean
 	}
 const selected = () =>
-	Stores.SelectedChannelStore as unknown as { getVoiceChannelId(): string | null }
+	Stores.SelectedChannelStore as unknown as {
+		getVoiceChannelId(): string | null
+	}
+
+const voiceStates = () =>
+	Stores.VoiceStateStore as unknown as
+		| {
+				getVoiceStateForUser?(
+					userId: string,
+				): { channelId?: string | null } | undefined
+		  }
+		| undefined
 
 const isPrivate = (channel: Channel) =>
 	channel.type === CHANNEL_TYPE_DM || channel.type === CHANNEL_TYPE_GROUP_DM
@@ -51,15 +66,11 @@ export default plugin<{ jsonStorage: Settings }>({
 
 		let voiceActions: VoiceActions | undefined
 
-		// Channel to return to, only when the last confirmation is recent.
-		const saved = read()
-		const wanted =
-			saved.enabled &&
-			saved.channelId &&
-			Date.now() - saved.lastSeen <= MAX_AGE_MS
-				? saved.channelId
-				: ''
-		let restoring = Boolean(wanted)
+		// Restore is armed whenever a channel is saved; target() decides if it is
+		// still right to rejoin it.
+		const armed = read()
+		let restoring = Boolean(armed.enabled && armed.channelId)
+		let wanted = ''
 		let tries = 0
 		let attempted = false
 		let lastAttempt = 0
@@ -71,7 +82,32 @@ export default plugin<{ jsonStorage: Settings }>({
 			write({ channelId, lastSeen: Date.now() })
 		const forget = () => write({ channelId: '', lastSeen: 0 })
 
-		log('start', { wanted: wanted || null })
+		// What the server thinks: after a reload it keeps you in the channel for
+		// a while, even though this session is not connected.
+		const serverChannelId = () => {
+			const me = users().getCurrentUser()?.id
+			if (!me) return null
+			return voiceStates()?.getVoiceStateForUser?.(me)?.channelId ?? null
+		}
+
+		const target = () => {
+			const s = read()
+			if (!s.enabled || !s.channelId) return ''
+			if (Date.now() - s.lastSeen <= MAX_AGE_MS) return s.channelId
+			// Too old to trust the timer, but the server still shows you there.
+			return serverChannelId() === s.channelId ? s.channelId : ''
+		}
+
+		log('start', {
+			armed: restoring,
+			server: (() => {
+				try {
+					return serverChannelId()
+				} catch {
+					return null
+				}
+			})(),
+		})
 
 		const restoreTimer = setInterval(() => {
 			if (!restoring) return clearInterval(restoreTimer)
@@ -100,6 +136,8 @@ export default plugin<{ jsonStorage: Settings }>({
 				// Give the last attempt time to connect before trying again.
 				if (Date.now() - lastAttempt < RETRY_GAP_MS) return
 
+				wanted = target()
+				if (!wanted) return
 				const channel = channels().getChannel(wanted)
 				if (!channel || !voiceActions) return
 				if (!isPrivate(channel) && !permissions().can(CONNECT, channel)) return
