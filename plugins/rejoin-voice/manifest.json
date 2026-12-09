@@ -4,7 +4,7 @@
 	"name": "Rejoin Voice",
 	"description": "Puts you back into your voice channel after the app reloads.",
 	"author": "TapochekQwq (https://github.com/TapochekQwq \"GitHub\")",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"icon": "VoiceNormalIcon",
 	"dependencies": {
 		"valenced.api": {

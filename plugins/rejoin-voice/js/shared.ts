@@ -15,4 +15,9 @@ export const DefaultSettings: Settings = {
 /** A restart later than this after the last confirmation is not a reload. */
 export const MAX_AGE_MS = 90_000
 export const HEARTBEAT_MS = 10_000
-export const RESTORE_TRIES = 45
+/** Seconds to keep trying; the gateway can take a while after a reload. */
+export const RESTORE_TRIES = 90
+/** Wait this long after a join attempt before trying again. */
+export const RETRY_GAP_MS = 4_000
+/** A disconnect only counts as leaving if it is still true after this. */
+export const LEAVE_CONFIRM_MS = 3_000

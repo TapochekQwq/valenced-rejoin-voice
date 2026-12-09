@@ -6,8 +6,10 @@ import SettingsComponent from './settings'
 import {
 	DefaultSettings,
 	HEARTBEAT_MS,
+	LEAVE_CONFIRM_MS,
 	MAX_AGE_MS,
 	RESTORE_TRIES,
+	RETRY_GAP_MS,
 } from './shared'
 import type { Settings } from './shared'
 
@@ -59,36 +61,53 @@ export default plugin<{ jsonStorage: Settings }>({
 				: ''
 		let restoring = Boolean(wanted)
 		let tries = 0
+		let attempted = false
+		let lastAttempt = 0
+		let leaveTimer: ReturnType<typeof setTimeout> | undefined
+
+		const log = (...args: unknown[]) => console.log('[rejoin-voice]', ...args)
 
 		const remember = (channelId: string) =>
 			write({ channelId, lastSeen: Date.now() })
 		const forget = () => write({ channelId: '', lastSeen: 0 })
 
+		log('start', { wanted: wanted || null })
+
 		const restoreTimer = setInterval(() => {
 			if (!restoring) return clearInterval(restoreTimer)
 			try {
-				// Already connected, or you joined something yourself.
-				if (selected().getVoiceChannelId()) {
+				// SelectedChannelStore is the source of truth for this session.
+				const current = selected().getVoiceChannelId()
+				if (current) {
+					// Connected: our rejoin worked, or you joined something yourself.
+					if (attempted && current === wanted) {
+						log('rejoined', current)
+						ToastActionCreators.open(`rejoin-voice-${Date.now()}`, {
+							text: 'Rejoined your voice channel',
+							variant: 'success',
+						})
+					}
 					restoring = false
 					return clearInterval(restoreTimer)
 				}
 
 				if (++tries > RESTORE_TRIES) {
+					log('gave up', { attempted })
 					restoring = false
 					return clearInterval(restoreTimer)
 				}
+
+				// Give the last attempt time to connect before trying again.
+				if (Date.now() - lastAttempt < RETRY_GAP_MS) return
 
 				const channel = channels().getChannel(wanted)
 				if (!channel || !voiceActions) return
 				if (!isPrivate(channel) && !permissions().can(CONNECT, channel)) return
 
-				restoring = false
-				clearInterval(restoreTimer)
+				lastAttempt = Date.now()
+				attempted = true
+				log('joining', wanted, `try ${tries}`)
 				voiceActions.selectVoiceChannel(wanted)
-				ToastActionCreators.open(`rejoin-voice-${Date.now()}`, {
-					text: 'Rejoined your voice channel',
-					variant: 'success',
-				})
 			} catch (e) {
 				self.reportError(e)
 			}
@@ -106,6 +125,7 @@ export default plugin<{ jsonStorage: Settings }>({
 		cleanup(
 			() => clearInterval(restoreTimer),
 			() => clearInterval(heartbeat),
+			() => clearTimeout(leaveTimer),
 			getModules(withProps('selectVoiceChannel'), exports => {
 				voiceActions = exports as VoiceActions
 			}),
@@ -116,11 +136,22 @@ export default plugin<{ jsonStorage: Settings }>({
 						const me = users().getCurrentUser()?.id
 						const mine = (payload.voiceStates ?? []).find(s => s.userId === me)
 						if (mine && read().enabled) {
-							if (mine.channelId) {
-								// You joined a channel yourself: stop restoring.
-								restoring = false
-								remember(mine.channelId)
-							} else if (mine.oldChannelId && !restoring) forget()
+							if (mine.channelId) remember(mine.channelId)
+							else if (mine.oldChannelId && !restoring) {
+								// A reload tears the old session down and can emit a stale
+								// "left" event, so only forget if we are still out later.
+								clearTimeout(leaveTimer)
+								leaveTimer = setTimeout(() => {
+									try {
+										if (!restoring && !selected().getVoiceChannelId()) {
+											log('left voice, forgetting channel')
+											forget()
+										}
+									} catch (e) {
+										self.reportError(e)
+									}
+								}, LEAVE_CONFIRM_MS)
+							}
 						}
 					} catch (e) {
 						self.reportError(e)
