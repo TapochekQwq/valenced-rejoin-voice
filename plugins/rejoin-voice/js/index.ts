@@ -66,11 +66,12 @@ export default plugin<{ jsonStorage: Settings }>({
 
 		let voiceActions: VoiceActions | undefined
 
-		// Restore is armed whenever a channel is saved; target() decides if it is
-		// still right to rejoin it.
-		const armed = read()
-		let restoring = Boolean(armed.enabled && armed.channelId)
+		// Storage loads from disk asynchronously: until then `cache` only holds
+		// the defaults, so nothing may be decided or written before `ready`.
+		let ready = false
+		let restoring = false
 		let wanted = ''
+		let reason = 'waiting'
 		let tries = 0
 		let attempted = false
 		let lastAttempt = 0
@@ -98,18 +99,33 @@ export default plugin<{ jsonStorage: Settings }>({
 			return serverChannelId() === s.channelId ? s.channelId : ''
 		}
 
-		log('start', {
-			armed: restoring,
-			server: (() => {
-				try {
-					return serverChannelId()
-				} catch {
-					return null
-				}
-			})(),
-		})
+		// Restore is armed whenever a channel is saved; target() decides if it is
+		// still right to rejoin it.
+		const arm = () => {
+			if (ready) return
+			ready = true
+			const saved = read()
+			restoring = Boolean(saved.enabled && saved.channelId)
+			let server: string | null = null
+			try {
+				server = serverChannelId()
+			} catch {}
+			log('start', {
+				armed: restoring,
+				saved: saved.channelId || null,
+				age: saved.lastSeen ? Date.now() - saved.lastSeen : null,
+				server,
+			})
+		}
+		if (jsonStorage.loaded) arm()
+		else
+			jsonStorage
+				.get()
+				.catch(e => self.reportError(e))
+				.then(arm)
 
 		const restoreTimer = setInterval(() => {
+			if (!ready) return
 			if (!restoring) return clearInterval(restoreTimer)
 			try {
 				// SelectedChannelStore is the source of truth for this session.
@@ -128,7 +144,11 @@ export default plugin<{ jsonStorage: Settings }>({
 				}
 
 				if (++tries > RESTORE_TRIES) {
-					log('gave up', { attempted })
+					log('gave up', { attempted, reason })
+					ToastActionCreators.open(`rejoin-voice-${Date.now()}`, {
+						text: `Rejoin Voice: could not rejoin (${reason})`,
+						variant: 'critical',
+					})
 					restoring = false
 					return clearInterval(restoreTimer)
 				}
@@ -137,13 +157,16 @@ export default plugin<{ jsonStorage: Settings }>({
 				if (Date.now() - lastAttempt < RETRY_GAP_MS) return
 
 				wanted = target()
-				if (!wanted) return
+				if (!wanted) return void (reason = 'channel too old')
 				const channel = channels().getChannel(wanted)
-				if (!channel || !voiceActions) return
-				if (!isPrivate(channel) && !permissions().can(CONNECT, channel)) return
+				if (!channel) return void (reason = 'channel not found')
+				if (!voiceActions) return void (reason = 'voice module missing')
+				if (!isPrivate(channel) && !permissions().can(CONNECT, channel))
+					return void (reason = 'no permission')
 
 				lastAttempt = Date.now()
 				attempted = true
+				reason = 'join did not connect'
 				log('joining', wanted, `try ${tries}`)
 				voiceActions.selectVoiceChannel(wanted)
 			} catch (e) {
@@ -152,6 +175,7 @@ export default plugin<{ jsonStorage: Settings }>({
 		}, 1000)
 
 		const heartbeat = setInterval(() => {
+			if (!ready) return
 			try {
 				const mine = selected().getVoiceChannelId()
 				if (mine && read().enabled) remember(mine)
@@ -170,6 +194,7 @@ export default plugin<{ jsonStorage: Settings }>({
 			onFluxEventDispatched<{ voiceStates: VoiceState[] }>(
 				'VOICE_STATE_UPDATES',
 				payload => {
+					if (!ready) return payload
 					try {
 						const me = users().getCurrentUser()?.id
 						const mine = (payload.voiceStates ?? []).find(s => s.userId === me)
